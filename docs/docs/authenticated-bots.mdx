@@ -82,6 +82,9 @@ deployment-wide lock, so two spawns never share an identity, whichever users sen
 identity is held, `POST /bots` answers **409** naming the meetings that hold them. A pool whose
 identities share a prefix (or nest one inside another) or a key pair is refused with a 503.
 
+An entry may carry a `name`, the label the commands below and the meeting row show; the default is
+the position in the pool, `BOT_USERDATA_S3_PATH` being `1`.
+
 Provision each identity with `make login`, setting `BOT_USERDATA_S3_PATH` and the `BOT_S3_*_KEY`
 pair to that identity's values. Raise the API user's `max_concurrent_bots` to the number of
 identities, or the per-user cap refuses the extra bots first.
@@ -115,15 +118,24 @@ The levers that make session lifetime a configured property instead of luck:
 ## When the session dies anyway — the recovery loop
 
 Eventually a session can decay past recovery (a Workspace policy change, a security challenge, a
-long idle gap). A bot restoring a signed-out session is reported as a failed meeting (the typed
-`auth_session_missing` verdict is landing with the signed-out detection change — until it merges,
-the failure surfaces as the join failing to proceed as the signed-in account; see
-[Troubleshooting](/troubleshooting#authenticated-bot-fails-or-joins-signed-out)). The fix is
-always the same one command:
+long idle gap, an account suspended by Google). The bot then finds the Google Meet guest lobby
+instead of its account: the meeting fails with the `auth_session_missing` reason, and **the identity
+goes out of service in the same transaction**, so no later spawn takes it. The meeting row's
+`data.auth_identity_disabled` holds the identity's name: its presence tells a client that sending
+the bot again will use another identity. When every identity is out of service, `POST /bots`
+answers **503**. (Zoom reports the same reason when a host restricts who may enter; that disables
+nothing.)
+
+Sign the account in again, then put it back in service. The next spawn follows, with no restart:
 
 ```bash
-make login    # re-provision; the next spawn picks the fresh session up automatically
+make login    # with that identity's BOT_USERDATA_S3_PATH and keys
+docker compose exec meeting-api \
+  python -m meeting_api.bot_spawn.identity_service enable userdata/bot-identity-2
 ```
+
+The same command shows every identity (`list`), and takes one out by hand
+(`disable userdata/bot-identity-2 "reason"`). A bot already in a call on that identity finishes it.
 
 If sessions die **soon after provisioning** rather than after weeks, don't just re-provision in a
 loop — check the lifetime levers above (is write-back running? one bot per session? stable

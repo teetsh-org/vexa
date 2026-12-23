@@ -20,7 +20,13 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from ..lifecycle.machine import dominant_completion_reason
-from .identities import IDENTITY_HOLDING_STATUSES, IdentityUsage, choose_identity
+from .identities import (
+    IDENTITY_HOLDING_STATUSES,
+    IdentityUsage,
+    choose_identity,
+    identity_name,
+    signed_out_identity,
+)
 from .ports import (
     DuplicateMeeting,
     MaxBotsExceeded,
@@ -46,6 +52,7 @@ class InMemoryMeetingRepo:
         self._next_id = 1
         self.sessions: list[dict] = []  # exposed for assertions (all sessions, all meetings)
         self.reopened: list[int] = []   # meeting ids continue_meeting reused
+        self.disabled_identities: set[str] = set()   # userdata paths out of service
 
     async def find_active(self, user_id, platform, native_meeting_id) -> Optional[dict]:
         for m in self._meetings.values():
@@ -85,7 +92,7 @@ class InMemoryMeetingRepo:
                 holder_meeting_id=max(holders) if holders else None,
                 last_used=max(used) if used else None,
             )
-        return choose_identity(list(paths), usage)
+        return choose_identity(list(paths), usage, self.disabled_identities)
 
     async def find_latest(self, user_id, platform, native_meeting_id) -> Optional[dict]:
         rows = [
@@ -337,6 +344,7 @@ class InMemoryMeetingRepo:
         row = self._meetings.get(sess["meeting_id"])
         if row is None:
             return
+        previous_status = row["status"]
         row["status"] = status
         if completion_reason is not None:
             row["data"]["completion_reason"] = completion_reason
@@ -344,6 +352,13 @@ class InMemoryMeetingRepo:
             row["data"]["failure_stage"] = failure_stage
         for k, v in (data or {}).items():
             row["data"][k] = v
+        signed_out = signed_out_identity(
+            platform=row["platform"], previous_status=previous_status, status=status,
+            completion_reason=completion_reason, data=row["data"],
+        )
+        if signed_out:
+            self.disabled_identities.add(signed_out)
+            row["data"]["auth_identity_disabled"] = identity_name(signed_out) or "unknown"
         return dict(row)
 
     async def count_active_bots(self, *, user_id, exclude_meeting_id=None) -> int:

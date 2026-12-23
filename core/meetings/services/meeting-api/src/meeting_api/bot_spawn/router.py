@@ -29,6 +29,7 @@ from .env_flags import InvalidFlagValue, resolve_spawn_flag
 from .ports import (
     AuthSessionBusy,
     AuthSessionNotConfigured,
+    AuthSessionsDisabled,
     MaxBotsExceeded,
     MeetingRepo,
     MeetingStopped,
@@ -484,6 +485,9 @@ def build_router(
         except AuthSessionNotConfigured as e:
             # Deployment misconfiguration (BOT_AUTHENTICATED without a complete userdata store) —
             # a service-side 503 like the transcription gate, never a silent anonymous join.
+            raise HTTPException(status_code=503, detail=str(e))
+        except AuthSessionsDisabled as e:
+            # Every stored session is out of service: an operator has to sign one in again.
             raise HTTPException(status_code=503, detail=str(e))
         except AuthSessionBusy as e:
             # One stored session, one live bot: the second concurrent authenticated spawn is

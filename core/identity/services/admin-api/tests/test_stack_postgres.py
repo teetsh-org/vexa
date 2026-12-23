@@ -22,7 +22,8 @@ from conftest import requires_docker
 
 pytestmark = requires_docker
 
-EXPECTED_TABLES = {"users", "api_tokens", "meetings", "transcriptions", "meeting_sessions"}
+EXPECTED_TABLES = {"users", "api_tokens", "meetings", "transcriptions", "meeting_sessions",
+                   "disabled_bot_identities"}
 DEAD_TABLES = {"recordings", "media_files"}
 
 

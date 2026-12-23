@@ -15,12 +15,15 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ..lifecycle.machine import dominant_completion_reason
+from ..obs import log_event
 from ..sessions import new_session
 from .identities import (
     IDENTITY_HOLDING_STATUSES,
     IDENTITY_LOCK_KEY,
     IdentityUsage,
     choose_identity,
+    identity_name,
+    signed_out_identity,
 )
 from .ports import (
     DuplicateMeeting,
@@ -132,10 +135,10 @@ class SqlAlchemyMeetingRepo:
         lock first (held to commit), so two spawns of any users never read the same identity as
         free; ``exclude_meeting_id`` is a row being reopened, which does not hold its own identity.
         One aggregate over every user's rows that ever carried one of ``paths``, matched by
-        containment so the ``data`` GIN index serves it."""
+        containment so the ``data`` GIN index serves it. Identities out of service are left out."""
         from sqlalchemy import and_, bindparam, case, func, or_, select, text
 
-        from ..sessions.models import Meeting
+        from ..sessions.models import DisabledBotIdentity, Meeting
 
         await db.execute(
             text("SELECT pg_advisory_xact_lock(CAST(:key AS bigint))").bindparams(
@@ -155,7 +158,10 @@ class SqlAlchemyMeetingRepo:
             path: IdentityUsage(holder_meeting_id=holder, last_used=last)
             for path, holder, last in (await db.execute(stmt)).all()
         }
-        return choose_identity(list(paths), usage)
+        disabled = set((await db.execute(
+            select(DisabledBotIdentity.path).where(DisabledBotIdentity.path.in_(list(paths)))
+        )).scalars().all())
+        return choose_identity(list(paths), usage, disabled)
 
     async def find_latest(self, user_id, platform, native_meeting_id) -> Optional[dict]:
         from sqlalchemy import select
@@ -314,9 +320,10 @@ class SqlAlchemyMeetingRepo:
         self, *, session_uid, status, completion_reason=None, failure_stage=None, data=None
     ) -> None:
         from sqlalchemy import select
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
         from sqlalchemy.orm.attributes import flag_modified
 
-        from ..sessions.models import Meeting, MeetingSession
+        from ..sessions.models import DisabledBotIdentity, Meeting, MeetingSession
 
         async with self._session_factory() as db:
             sess = (
@@ -331,6 +338,7 @@ class SqlAlchemyMeetingRepo:
             ).scalars().first()
             if m is None:
                 return
+            previous_status = m.status
             m.status = status
             merged = dict(m.data) if isinstance(m.data, dict) else {}
             if completion_reason is not None:
@@ -353,6 +361,25 @@ class SqlAlchemyMeetingRepo:
                         select(_func.count()).select_from(Transcription).where(Transcription.meeting_id == m.id)
                     )
                 ).scalar() or 0
+            # In the same commit as the failure, so whoever reads it and asks for another bot gets
+            # another identity.
+            signed_out = signed_out_identity(
+                platform=m.platform, previous_status=previous_status, status=status,
+                completion_reason=completion_reason, data=merged,
+            )
+            if signed_out:
+                await db.execute(
+                    pg_insert(DisabledBotIdentity)
+                    .values(path=signed_out, reason="auth_session_missing", meeting_id=m.id)
+                    .on_conflict_do_nothing(index_elements=["path"])
+                )
+                merged["auth_identity_disabled"] = identity_name(signed_out) or "unknown"
+                log_event(
+                    "bot_identity_disabled", audience="system", level="warning",
+                    span="lifecycle.callback", meeting_id=str(m.id),
+                    fields={"identity": merged["auth_identity_disabled"],
+                            "reason": "auth_session_missing"},
+                )
             m.data = merged
             flag_modified(m, "data")
             # Naive UTC into the naive time columns (tz-aware → asyncpg DataError, per set_bot_container).

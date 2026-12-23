@@ -168,3 +168,16 @@ class MeetingSession(Base):
     __table_args__ = (
         UniqueConstraint("meeting_id", "session_uid", name="_meeting_session_uc"),
     )
+
+
+class DisabledBotIdentity(Base):
+    """An authenticated-bot identity out of service, keyed by its userdata path: no spawn takes it
+    while the row exists. Written by the meeting that found the session signed out, or by an
+    operator."""
+
+    __tablename__ = "disabled_bot_identities"
+
+    path = Column(String(1024), primary_key=True)
+    reason = Column(String(255), nullable=False)
+    meeting_id = Column(Integer, nullable=True)
+    disabled_at = Column(DateTime, nullable=False, server_default=func.now())

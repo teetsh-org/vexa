@@ -103,3 +103,39 @@ async def test_reopen_takes_a_free_identity(repo):
     reopened = await repo.reopen_meeting(meeting_id=first["id"], data_patch={}, identity_paths=PATHS)
     assert reopened["status"] == "requested"
     assert reopened["data"]["auth_userdata_path"] == "userdata/id-1"
+
+
+async def test_signed_out_identity_leaves_the_pool_until_enabled(repo):
+    from meeting_api.bot_spawn.identities import BotIdentity
+    from meeting_api.bot_spawn.identity_service import describe, disable, enable
+    from meeting_api.bot_spawn.ports import AuthSessionsDisabled
+
+    sessions = repo._session_factory
+    first = await _create(repo, 1, "nat-a")
+    await repo.create_session(meeting_id=first["id"], session_uid="s-1")
+    failed = await repo.update_meeting_status(
+        session_uid="s-1", status="failed", completion_reason="auth_session_missing",
+    )
+    assert failed["data"]["auth_identity_disabled"]
+    again = await _create(repo, 1, "nat-a")
+    assert again["data"]["auth_userdata_path"] == "userdata/id-2"
+    await _set_status(repo, again["id"], "completed")
+    await disable(sessions, "userdata/id-2", "suspended")
+    await disable(sessions, "userdata/id-2", "again")                 # the first reason is kept
+    with pytest.raises(AuthSessionsDisabled):
+        await _create(repo, 1, "nat-b")
+
+    pool = [BotIdentity("userdata/id-1", None, None), BotIdentity("userdata/id-3", None, None, "3")]
+    states = await describe(sessions, pool)
+    assert [(s["name"], s["path"], s["enabled"]) for s in states] == [
+        ("1", "userdata/id-1", False), ("3", "userdata/id-3", True), (None, "userdata/id-2", False),
+    ]
+    assert states[0]["meeting_id"] == first["id"] and states[2]["reason"] == "suspended"
+
+    await enable(sessions, "userdata/id-1")
+    # The settled meeting is written again (transcript finalization): the identity stays enabled.
+    await repo.update_meeting_status(
+        session_uid="s-1", status="failed", completion_reason="auth_session_missing",
+    )
+    third = await _create(repo, 1, "nat-b")
+    assert third["data"]["auth_userdata_path"] == "userdata/id-1"

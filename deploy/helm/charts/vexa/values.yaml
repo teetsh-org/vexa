@@ -243,7 +243,7 @@ meetingApi:
   botS3AccessKey: ""
   botS3SecretKey: ""
   # Further identities, one concurrent authenticated bot each: a provisioned account under its own
-  # prefix with its own scoped key pair. Rendered to BOT_EXTRA_IDENTITIES as JSON.
+  # prefix with its own scoped key pair, and an optional `name` label. Rendered to BOT_EXTRA_IDENTITIES as JSON.
   #   - {path: userdata/bot-identity-2, accessKey: "...", secretKey: "..."}
   botExtraIdentities: []
   logLevel: "info"

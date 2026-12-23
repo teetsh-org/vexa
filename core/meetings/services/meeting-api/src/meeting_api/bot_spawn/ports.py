@@ -86,7 +86,8 @@ class MeetingRepo(Protocol):
           1b. identity — when ``identity_paths`` is given (authenticated bots), take the least
              recently used identity no live meeting of ANY user holds (``identities.choose_identity``)
              and write it to ``data.auth_userdata_path``; none free raises ``AuthSessionBusy``
-             (→ HTTP 409). Serialized deployment-wide (``identities.IDENTITY_LOCK_KEY``), since
+             (→ HTTP 409), every one out of service raises ``AuthSessionsDisabled`` (→ HTTP 503).
+             Serialized deployment-wide (``identities.IDENTITY_LOCK_KEY``), since
              identities are shared by every user;
           2. cap — if ``max_concurrent`` is set and the user already has ``>= max_concurrent`` ACTIVE
              bots (``browser_session`` excluded; ``exclude_meeting_id`` not counted), raise
@@ -300,6 +301,17 @@ class AuthSessionNotConfigured(Exception):
     silently joins anonymous when the operator configured signed-in."""
 
 
+class AuthSessionsDisabled(Exception):
+    """Every configured authenticated identity is out of service — HTTP 503. A spawn is refused
+    before any DB write; it works again once an operator puts an identity back in service."""
+
+    def __init__(self):
+        super().__init__(
+            "every authenticated session is out of service: sign one in again and enable it "
+            "(python -m meeting_api.bot_spawn.identity_service enable <path>)"
+        )
+
+
 class AuthSessionBusy(Exception):
     """Every configured authenticated identity is held by a live meeting — HTTP 409.
 
@@ -370,7 +382,9 @@ def _stopped_reopen_detail(meeting_id) -> str:
 # row, so the first run's ending is history, not noise: erasing it left no record that the row had
 # ever completed, which is how a resurrected row (rev 193, 26313) read as if it had never ended.
 _COMPLETION_HISTORY_KEY = "completion_history"
-_ARCHIVED_KEYS = ("completion_reason", "failure_stage", "failure_reason")
+_ARCHIVED_KEYS = (
+    "completion_reason", "failure_stage", "failure_reason", "auth_identity_disabled",
+)
 _COMPLETION_HISTORY_CAP = 20
 
 

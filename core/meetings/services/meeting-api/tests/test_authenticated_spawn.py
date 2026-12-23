@@ -15,7 +15,11 @@ import pytest
 from meeting_api.bot_spawn import build_invocation, mint_meeting_token, request_bot
 from meeting_api.bot_spawn.fakes import FakeRuntimeClient, InMemoryMeetingRepo
 from meeting_api.bot_spawn.invocation import conforms_invocation
-from meeting_api.bot_spawn.ports import AuthSessionBusy, AuthSessionNotConfigured
+from meeting_api.bot_spawn.ports import (
+    AuthSessionBusy,
+    AuthSessionNotConfigured,
+    AuthSessionsDisabled,
+)
 
 SECRET = "test-admin-token"
 USER = 7
@@ -269,3 +273,67 @@ def test_choose_identity_order():
     with pytest.raises(AuthSessionBusy) as exc:
         choose_identity(["a"], {"a": IdentityUsage(holder_meeting_id=9)})
     assert exc.value.conflicting_meeting_ids == [9]
+
+
+# ── out of service: a signed-out identity leaves the pool ────────────────────────────────────────
+
+async def _fail(repo, meeting_id, reason="auth_session_missing"):
+    session = next(s["session_uid"] for s in repo.sessions if s["meeting_id"] == meeting_id)
+    return await repo.update_meeting_status(
+        session_uid=session, status="failed", completion_reason=reason, failure_stage="joining",
+    )
+
+
+async def test_signed_out_identity_leaves_the_pool(monkeypatch):
+    _set_auth_env(monkeypatch, BOT_EXTRA_IDENTITIES=json.dumps([
+        {"path": "userdata/bot-identity-2", "accessKey": "k2", "secretKey": "s2", "name": "second"},
+    ]))
+    repo, runtime = InMemoryMeetingRepo(), FakeRuntimeClient()
+    first = await _spawn(repo, runtime, "aaa-aaaa-aaa")
+    failed = await _fail(repo, first["id"])
+    assert failed["data"]["auth_identity_disabled"] == "1"
+    second = await _spawn(repo, runtime, "aaa-aaaa-aaa")     # the same call, sent again at once
+    assert repo._meetings[second["id"]]["data"]["auth_userdata_path"] == "userdata/bot-identity-2"
+    failed = await _fail(repo, second["id"])
+    assert failed["data"]["auth_identity_disabled"] == "second"
+
+    rows = dict(repo._meetings)
+    with pytest.raises(AuthSessionsDisabled):
+        await _spawn(repo, runtime, "bbb-bbbb-bbb")
+    assert repo._meetings == rows
+
+    repo.disabled_identities.clear()
+    await _spawn(repo, runtime, "bbb-bbbb-bbb")
+
+
+async def test_other_failures_keep_the_identity(monkeypatch):
+    _set_auth_env(monkeypatch)
+    repo, runtime = InMemoryMeetingRepo(), FakeRuntimeClient()
+    row = await _spawn(repo, runtime)
+    failed = await _fail(repo, row["id"], reason="join_failure")
+    assert "auth_identity_disabled" not in failed["data"]
+    assert repo.disabled_identities == set()
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({}, "p"),
+    ({"platform": "zoom"}, None),                 # the host restricts entry: not the session
+    ({"previous_status": "failed"}, None),        # a repeated write after an operator re-enabled it
+    ({"completion_reason": "join_failure"}, None),
+    ({"data": {}}, None),                         # an anonymous bot
+])
+def test_signed_out_identity_rule(change, expected):
+    from meeting_api.bot_spawn.identities import signed_out_identity
+
+    args = {"platform": "google_meet", "previous_status": "joining", "status": "failed",
+            "completion_reason": "auth_session_missing", "data": {"auth_userdata_path": "p"}}
+    assert signed_out_identity(**{**args, **change}) == expected
+
+
+def test_choose_identity_leaves_disabled_out():
+    from meeting_api.bot_spawn.identities import IdentityUsage, choose_identity
+
+    assert choose_identity(["a", "b"], {}, {"a"}) == "b"
+    with pytest.raises(AuthSessionBusy) as exc:     # only the ones in service are named as held
+        choose_identity(["a", "b"], {"b": IdentityUsage(holder_meeting_id=4)}, {"a"})
+    assert exc.value.conflicting_meeting_ids == [4]
